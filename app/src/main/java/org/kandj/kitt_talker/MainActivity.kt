@@ -50,6 +50,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONObject
 import org.kandj.kitt_talker.ui.theme.KittTalkerTheme
 import retrofit2.Call
@@ -61,20 +62,23 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 enum class InteractionState {
     IDLE,           // 待機停止中
-    LISTENING,      // マイク待受中 (VAD稼働中)
-    HEARING,        // ユーザーが話し中 (音声入力検出中)
-    SENDING,        // 録音完了、サーバーSTT(Whisper)へ送信中
-    WAITING_REPLY,  // Kittの返答待ち (音声生成ポーリング中)
+    LISTENING,      // マイク待受中 (Silero VAD稼働中)
+    HEARING,        // ユーザーが話し中 (96msごとに 0x01 PCM ストリーム送信中)
+    SENDING,        // HTTPフォールバック送信中
+    WAITING_REPLY,  // Kittの返答待ち (マイクは開いたまま言い足し合流可能！)
     PLAYING         // Kittが音声再生中 (エコー防止のためマイクミュート)
 }
 
 class MainActivity : ComponentActivity() {
     private lateinit var exoPlayer: ExoPlayer
 
-    // Default values
     private val DEFAULT_KITT_ID = "2d16ba43-3eb0-46c2-9583-e38dbb82c5fa"
     private val DEFAULT_BASE_URL = ""
 
@@ -128,7 +132,6 @@ class MainActivity : ComponentActivity() {
         // 展示・対話中のスリープ・スタンバイを無効化 (Keep Screen On)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        // Init ExoPlayer
         exoPlayer = ExoPlayer.Builder(this).build()
 
         setContent {
@@ -185,18 +188,24 @@ fun KittScreen(
     var lastErrorText by remember { mutableStateOf("") }
     var currentMood by remember { mutableStateOf("neutral") }
 
-    // Kitt Selection State
     var kitts by remember { mutableStateOf(emptyList<Kitt>()) }
     var expanded by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val isAudioPlaying = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
-    val isSendingAudio = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
-    val isPolling = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
-    val isWsConnected = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
-    val isStreamComplete = remember { java.util.concurrent.atomic.AtomicBoolean(true) }
+    val isAudioPlaying = remember { AtomicBoolean(false) }
+    val isSendingHttpAudio = remember { AtomicBoolean(false) }
+    val isPolling = remember { AtomicBoolean(false) }
+    val isWsConnected = remember { AtomicBoolean(false) }
+    val isStreamComplete = remember { AtomicBoolean(true) }
+    val beepMuteUntilMs = remember { AtomicLong(0L) }
+
+    val activeWebSocketRef = remember { AtomicReference<WebSocket?>(null) }
+    val utteranceSeqGen = remember { AtomicInteger(0) }
+    val activeStreamSeq = remember { AtomicInteger(0) }
+    val currentUtteranceStreamedWs = remember { AtomicBoolean(false) }
+
     var wsConnectedState by remember { mutableStateOf(false) }
     var isForeground by remember { mutableStateOf(true) }
 
@@ -212,29 +221,119 @@ fun KittScreen(
     val currentKittId by rememberUpdatedState(kittId)
     val currentBaseUrl by rememberUpdatedState(baseUrl)
 
-    // VoiceActivityDetector: アプリ起動中ずっと単一インスタンスを保持
+    val vadHolder = remember { AtomicReference<VoiceActivityDetector?>(null) }
+
+    // v=2 超低遅延 AudioTrack (MODE_STREAM) プレイヤー
+    val streamingPlayer = remember {
+        StreamingAudioPlayer(
+            onPlaybackStarted = {
+                isAudioPlaying.set(true)
+                scope.launch(Dispatchers.Main) {
+                    interactionState = InteractionState.PLAYING
+                    statusText = "Kitt is talking..."
+                }
+            },
+            onPlaybackCompleted = {
+                isAudioPlaying.set(false)
+                vadHolder.get()?.markPlaybackEndedNow()
+                scope.launch(Dispatchers.Main) {
+                    if (!isStreamComplete.get()) {
+                        interactionState = InteractionState.WAITING_REPLY
+                        statusText = "Kitt is thinking..."
+                    } else {
+                        interactionState = InteractionState.IDLE
+                        statusText = "Finished speaking."
+                        delay(VadConfig.POST_PLAYBACK_MUTE_GUARD_MS)
+                        if (!isAudioPlaying.get() && !exoPlayer.isPlaying && exoPlayer.mediaItemCount == 0) {
+                            interactionState = InteractionState.LISTENING
+                            statusText = "Listening (Ready)..."
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    DisposableEffect(streamingPlayer) {
+        onDispose {
+            streamingPlayer.release()
+        }
+    }
+
+    // Silero VAD v5 + 近接距離ゲート (700/300) + 動的2段階無音テール (608ms/864ms)
     val vad = remember {
         VoiceActivityDetector(
+            context = context.applicationContext,
             onSpeechStarted = {
+                val ws = activeWebSocketRef.get()
+                if (isWsConnected.get() && ws != null) {
+                    val seq = utteranceSeqGen.incrementAndGet()
+                    activeStreamSeq.set(seq)
+                    val startJson = JSONObject()
+                        .put("type", "audio_stream_start")
+                        .put("seq", seq)
+                        .put("sample_rate", VadConfig.SAMPLE_RATE)
+                        .toString()
+                    val sent = ws.send(startJson)
+                    currentUtteranceStreamedWs.set(sent)
+                } else {
+                    currentUtteranceStreamedWs.set(false)
+                }
+
                 scope.launch(Dispatchers.Main) {
-                    Log.i("KittTalker", "VAD: User started speaking")
+                    Log.i("KittTalker", "VAD: Speech started (wsStream=${currentUtteranceStreamedWs.get()})")
                     interactionState = InteractionState.HEARING
                     statusText = "Hearing voice..."
                 }
             },
+            onSpeechChunk = { pcmBytes ->
+                if (currentUtteranceStreamedWs.get()) {
+                    val ws = activeWebSocketRef.get()
+                    val seq = activeStreamSeq.get()
+                    if (ws != null && isWsConnected.get()) {
+                        val frame = StreamingAudioPlayer.encodeUpstreamPcmFrame(seq, pcmBytes)
+                        if (!ws.send(ByteString.of(frame, 0, frame.size))) {
+                            currentUtteranceStreamedWs.set(false)
+                        }
+                    } else {
+                        currentUtteranceStreamedWs.set(false)
+                    }
+                }
+            },
             onSpeechEnded = { wavBytes ->
-                // 重複送信防止 (In-Flight Lock)
-                if (isSendingAudio.getAndSet(true)) {
-                    Log.w("KittTalker", "VAD: Already sending audio, ignoring duplicate speech end")
+                // 確認音「ピピッ」の間だけ短時間 (350ms) マイクをマスクし、その後は言い足し合流のためマイクを開く！
+                beepMuteUntilMs.set(System.currentTimeMillis() + VadConfig.SEND_BEEP_MUTE_GUARD_MS)
+                playSendBeep()
+
+                val ws = activeWebSocketRef.get()
+                val seq = activeStreamSeq.get()
+                if (currentUtteranceStreamedWs.getAndSet(false) && isWsConnected.get() && ws != null) {
+                    val commitJson = JSONObject()
+                        .put("type", "audio_stream_commit")
+                        .put("seq", seq)
+                        .toString()
+                    if (ws.send(commitJson)) {
+                        scope.launch(Dispatchers.Main) {
+                            Log.i("KittTalker", "WS v2: Committed audio stream seq=$seq")
+                            if (!isAudioPlaying.get() && interactionState != InteractionState.PLAYING) {
+                                interactionState = InteractionState.WAITING_REPLY
+                                statusText = "Kitt is thinking..."
+                            }
+                        }
+                        return@VoiceActivityDetector
+                    }
+                }
+
+                // Fallback: WS未接続時のみ HTTP Multipart POST (`/kitts/:id/talk_audio`) を使用
+                if (isSendingHttpAudio.getAndSet(true)) {
+                    Log.w("KittTalker", "HTTP Fallback: Already sending audio, ignoring duplicate")
                     return@VoiceActivityDetector
                 }
 
                 scope.launch(Dispatchers.Main) {
-                    Log.i("KittTalker", "VAD: Speech ended (${wavBytes.size} bytes). Sending to Kitt...")
+                    Log.i("KittTalker", "HTTP Fallback: Sending WAV (${wavBytes.size} bytes)...")
                     interactionState = InteractionState.SENDING
                     statusText = "Thinking..."
-                    // 会場で画面を見なくても「送信開始した」ことが耳で分かる確認音
-                    playSendBeep()
 
                     val service = currentApiService
                     val id = currentKittId
@@ -243,9 +342,10 @@ fun KittScreen(
                     if (service == null) {
                         lastErrorText = "[${formatNowTime()}] Server not connected"
                         statusText = "Error: Server not connected"
+                        beepMuteUntilMs.set(System.currentTimeMillis() + VadConfig.ERROR_BEEP_MUTE_GUARD_MS)
                         playErrorBeep()
                         delay(700)
-                        isSendingAudio.set(false)
+                        isSendingHttpAudio.set(false)
                         interactionState = InteractionState.IDLE
                         return@launch
                     }
@@ -255,19 +355,17 @@ fun KittScreen(
                         id = id,
                         wavBytes = wavBytes,
                         onSuccess = { res ->
-                            isSendingAudio.set(false)
+                            isSendingHttpAudio.set(false)
                             if (res.status == "ignored") {
                                 Log.i("KittTalker", "STT ignored: ${res.message}")
                                 interactionState = InteractionState.LISTENING
                                 statusText = "Listening (Ready)..."
                             } else {
-                                Log.i("KittTalker", "STT Text: \"${res.text}\", Reply: \"${res.reply}\"")
                                 recognizedText = res.text ?: ""
                                 currentMood = res.mood ?: "neutral"
 
                                 if (!res.audioPath.isNullOrBlank()) {
-                                    // 音声パスが即座に返ってきた場合 (WS未接続時の同期フォールバック)
-                                    if (!isWsConnected.get() && !exoPlayer.isPlaying && exoPlayer.mediaItemCount == 0) {
+                                    if (!isWsConnected.get() && !streamingPlayer.isPlaying() && !exoPlayer.isPlaying && exoPlayer.mediaItemCount == 0) {
                                         isStreamComplete.set(true)
                                         interactionState = InteractionState.PLAYING
                                         statusText = "Kitt is talking..."
@@ -277,7 +375,6 @@ fun KittScreen(
                                     !isAudioPlaying.get() &&
                                     exoPlayer.mediaItemCount == 0
                                 ) {
-                                    // 非同期TTS生成中の場合、WSプッシュまたはポーリングで待機
                                     interactionState = InteractionState.WAITING_REPLY
                                     statusText = "Kitt is thinking..."
                                 }
@@ -288,10 +385,10 @@ fun KittScreen(
                             lastErrorText = "[${formatNowTime()}] $error"
                             statusText = "STT Error (Auto-recovering...)"
                             scope.launch {
-                                // エラー音を鳴らしている間は isSendingAudio = true のまま維持してマイクがエラー音を拾うのを防ぐ
+                                beepMuteUntilMs.set(System.currentTimeMillis() + VadConfig.ERROR_BEEP_MUTE_GUARD_MS)
                                 playErrorBeep()
                                 delay(700)
-                                isSendingAudio.set(false)
+                                isSendingHttpAudio.set(false)
                                 if (!isAudioPlaying.get() && interactionState != InteractionState.PLAYING) {
                                     interactionState = InteractionState.LISTENING
                                     statusText = "Listening (Ready)..."
@@ -301,15 +398,38 @@ fun KittScreen(
                     )
                 }
             },
+            onSpeechAborted = {
+                if (currentUtteranceStreamedWs.getAndSet(false)) {
+                    val ws = activeWebSocketRef.get()
+                    val seq = activeStreamSeq.get()
+                    if (ws != null && isWsConnected.get()) {
+                        val abortJson = JSONObject()
+                            .put("type", "audio_stream_abort")
+                            .put("seq", seq)
+                            .toString()
+                        ws.send(abortJson)
+                    }
+                }
+                scope.launch(Dispatchers.Main) {
+                    if (!isAudioPlaying.get() &&
+                        interactionState == InteractionState.HEARING
+                    ) {
+                        interactionState = InteractionState.LISTENING
+                        statusText = "Listening (Ready)..."
+                    }
+                }
+            },
             checkIsMuted = {
                 isAudioPlaying.get() ||
-                        isSendingAudio.get() ||
-                        interactionState == InteractionState.PLAYING ||
-                        interactionState == InteractionState.SENDING ||
-                        interactionState == InteractionState.WAITING_REPLY
+                    streamingPlayer.isPlaying() ||
+                    isSendingHttpAudio.get() ||
+                    interactionState == InteractionState.PLAYING ||
+                    interactionState == InteractionState.SENDING ||
+                    System.currentTimeMillis() < beepMuteUntilMs.get()
             }
         )
     }
+    vadHolder.set(vad)
 
     // Permission launcher
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -346,6 +466,7 @@ fun KittScreen(
                 Lifecycle.Event.ON_PAUSE -> {
                     isForeground = false
                     vad.stop()
+                    streamingPlayer.interrupt()
                     if (interactionState == InteractionState.LISTENING || interactionState == InteractionState.HEARING) {
                         interactionState = InteractionState.IDLE
                         statusText = "Paused"
@@ -361,31 +482,35 @@ fun KittScreen(
         }
     }
 
-    // ExoPlayer Listener: 再生完了時にエコーガードディレイを挟んで待受復帰
+    // ExoPlayer Listener (HTTPポーリング・旧互換用フォールバック再生の完了監視)
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                isAudioPlaying.set(isPlaying)
+                if (isPlaying) {
+                    isAudioPlaying.set(true)
+                } else if (!streamingPlayer.isPlaying()) {
+                    isAudioPlaying.set(false)
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
                     Player.STATE_ENDED -> {
-                        isAudioPlaying.set(false)
+                        if (!streamingPlayer.isPlaying()) {
+                            isAudioPlaying.set(false)
+                        }
+                        vad.markPlaybackEndedNow()
                         exoPlayer.clearMediaItems()
                         if (!isStreamComplete.get()) {
-                            Log.d("KittTalker", "ExoPlayer: Chunk ended, waiting for remaining TTS chunks...")
                             interactionState = InteractionState.WAITING_REPLY
                             statusText = "Kitt is thinking..."
                         } else {
-                            Log.d("KittTalker", "ExoPlayer: Playback Ended")
                             interactionState = InteractionState.IDLE
                             statusText = "Finished speaking."
 
-                            // エコー防止（残響カット）のため 600ms 待機してから待受復帰
                             scope.launch {
-                                delay(600)
-                                if (!exoPlayer.isPlaying && exoPlayer.mediaItemCount == 0) {
+                                delay(VadConfig.POST_PLAYBACK_MUTE_GUARD_MS)
+                                if (!streamingPlayer.isPlaying() && !exoPlayer.isPlaying && exoPlayer.mediaItemCount == 0) {
                                     interactionState = InteractionState.LISTENING
                                     statusText = "Listening (Ready)..."
                                 }
@@ -400,7 +525,9 @@ fun KittScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                isAudioPlaying.set(false)
+                if (!streamingPlayer.isPlaying()) {
+                    isAudioPlaying.set(false)
+                }
                 isStreamComplete.set(true)
                 exoPlayer.clearMediaItems()
                 Log.e("KittTalker", "ExoPlayer Error: ${error.message}", error)
@@ -408,10 +535,9 @@ fun KittScreen(
                 statusText = "Playback error (Auto-recovering...)"
                 interactionState = InteractionState.IDLE
                 scope.launch {
-                    isSendingAudio.set(true)
+                    beepMuteUntilMs.set(System.currentTimeMillis() + VadConfig.ERROR_BEEP_MUTE_GUARD_MS)
                     playErrorBeep()
                     delay(800)
-                    isSendingAudio.set(false)
                     interactionState = InteractionState.LISTENING
                     statusText = "Listening (Ready)..."
                 }
@@ -432,10 +558,9 @@ fun KittScreen(
                     Log.w("KittTalker", "Watchdog: Timeout waiting for TTS reply (25s). Auto-recovering to LISTENING.")
                     lastErrorText = "[${formatNowTime()}] Reply timeout (TTS > 25s)"
                     statusText = "Reply timeout (Auto-recovering...)"
-                    isSendingAudio.set(true)
+                    beepMuteUntilMs.set(System.currentTimeMillis() + VadConfig.ERROR_BEEP_MUTE_GUARD_MS)
                     playErrorBeep()
                     delay(700)
-                    isSendingAudio.set(false)
                     interactionState = InteractionState.LISTENING
                     statusText = "Listening (Ready)..."
                 }
@@ -446,9 +571,10 @@ fun KittScreen(
                     Log.w("KittTalker", "Watchdog: Timeout sending audio (50s). Auto-recovering to LISTENING.")
                     lastErrorText = "[${formatNowTime()}] Send timeout (> 50s)"
                     statusText = "Send timeout (Auto-recovering...)"
+                    beepMuteUntilMs.set(System.currentTimeMillis() + VadConfig.ERROR_BEEP_MUTE_GUARD_MS)
                     playErrorBeep()
                     delay(700)
-                    isSendingAudio.set(false)
+                    isSendingHttpAudio.set(false)
                     interactionState = InteractionState.LISTENING
                     statusText = "Listening (Ready)..."
                 }
@@ -475,14 +601,14 @@ fun KittScreen(
         })
     }
 
-    // Initial load of Kitts (Reload when baseUrl changes)
     LaunchedEffect(baseUrl) {
         loadKitts(null)
     }
 
-    // WebSocket connection effect: フォアグラウンド中は常時WS接続を維持し、チャンク単位で最速再生
+    // WebSocket v2 connection effect: 双方向バイナリ PCM ストリーミング接続を常時維持
     LaunchedEffect(baseUrl, kittId, isForeground) {
         if (!isForeground || apiService == null || baseUrl.isBlank() || kittId.isBlank()) {
+            activeWebSocketRef.set(null)
             isWsConnected.set(false)
             wsConnectedState = false
             return@LaunchedEffect
@@ -494,20 +620,29 @@ fun KittScreen(
             cleanBase.startsWith("http://") -> "ws://" + cleanBase.removePrefix("http://")
             else -> return@LaunchedEffect
         }
-        val wsUrl = "$wsBase/kitts/$kittId/ws"
+        val wsUrl = "$wsBase/kitts/$kittId/ws?v=2"
 
         while (true) {
             val disconnectSignal = CompletableDeferred<Unit>()
             var currentSocket: WebSocket? = null
             try {
-                Log.i("KittTalker", "WS: Connecting to $wsUrl")
+                Log.i("KittTalker", "WS v2: Connecting to $wsUrl")
                 val request = Request.Builder().url(wsUrl).build()
                 currentSocket = wsClient.newWebSocket(request, object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
-                        Log.i("KittTalker", "WS: Connected ($wsUrl)")
+                        Log.i("KittTalker", "WS v2: Connected ($wsUrl)")
+                        activeWebSocketRef.set(webSocket)
                         isWsConnected.set(true)
                         scope.launch(Dispatchers.Main) {
                             wsConnectedState = true
+                        }
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                        val subChunk = StreamingAudioPlayer.parseDownstreamPcmFrame(bytes.toByteArray())
+                        if (subChunk != null) {
+                            isStreamComplete.set(false)
+                            streamingPlayer.enqueueSubChunk(subChunk)
                         }
                     }
 
@@ -526,13 +661,36 @@ fun KittScreen(
                                             }
                                         }
                                     }
+                                    "stt_ignored" -> {
+                                        Log.i("KittTalker", "WS v2: Server ignored noise clip; returning to LISTENING")
+                                        if (!isAudioPlaying.get() &&
+                                            !streamingPlayer.isPlaying() &&
+                                            interactionState == InteractionState.WAITING_REPLY
+                                        ) {
+                                            interactionState = InteractionState.LISTENING
+                                            statusText = "Listening (Ready)..."
+                                        }
+                                    }
+                                    "talk_meta" -> {
+                                        val mood = obj.optString("mood", "neutral").ifBlank { "neutral" }
+                                        currentMood = mood
+                                        isStreamComplete.set(false)
+                                        streamingPlayer.markTurnStarted()
+                                    }
+                                    "audio_interrupt" -> {
+                                        Log.i("KittTalker", "WS v2: Received audio_interrupt")
+                                        isStreamComplete.set(true)
+                                        streamingPlayer.interrupt()
+                                        isAudioPlaying.set(false)
+                                        interactionState = InteractionState.LISTENING
+                                        statusText = "Listening (Ready)..."
+                                    }
                                     "talk_chunk" -> {
+                                        // v1互換フォールバック
                                         val audioPath = obj.optString("audio_path", "")
                                         val mood = obj.optString("mood", "neutral")
                                         val isLast = obj.optBoolean("is_last", false)
-                                        val chunkIdx = obj.optInt("chunk_index", 0)
-                                        if (audioPath.isNotBlank()) {
-                                            Log.i("KittTalker", "WS: Received talk_chunk[$chunkIdx] (isLast=$isLast): $audioPath")
+                                        if (audioPath.isNotBlank() && !streamingPlayer.isActiveOrQueued()) {
                                             isStreamComplete.set(isLast)
                                             currentMood = mood.ifBlank { "neutral" }
                                             interactionState = InteractionState.PLAYING
@@ -543,8 +701,7 @@ fun KittScreen(
                                     "talk" -> {
                                         val audioPath = obj.optString("audio_path", "")
                                         val mood = obj.optString("mood", "neutral")
-                                        if (audioPath.isNotBlank()) {
-                                            Log.i("KittTalker", "WS: Received talk: $audioPath")
+                                        if (audioPath.isNotBlank() && !streamingPlayer.isActiveOrQueued()) {
                                             isStreamComplete.set(true)
                                             currentMood = mood.ifBlank { "neutral" }
                                             interactionState = InteractionState.PLAYING
@@ -553,17 +710,27 @@ fun KittScreen(
                                         }
                                     }
                                     "talk_complete" -> {
-                                        Log.i("KittTalker", "WS: Received talk_complete")
+                                        Log.i("KittTalker", "WS v2: Received talk_complete")
                                         isStreamComplete.set(true)
-                                        if (!exoPlayer.isPlaying &&
+                                        streamingPlayer.markStreamComplete()
+
+                                        val hasError = obj.optBoolean("error", false)
+                                        if (!streamingPlayer.isActiveOrQueued() &&
+                                            !exoPlayer.isPlaying &&
                                             exoPlayer.playbackState != Player.STATE_BUFFERING &&
-                                            exoPlayer.mediaItemCount == 0 &&
-                                            interactionState == InteractionState.WAITING_REPLY
+                                            exoPlayer.mediaItemCount == 0
                                         ) {
-                                            delay(600)
-                                            if (!exoPlayer.isPlaying && exoPlayer.mediaItemCount == 0) {
-                                                interactionState = InteractionState.LISTENING
-                                                statusText = "Listening (Ready)..."
+                                            if (hasError) {
+                                                lastErrorText = "[${formatNowTime()}] Server TTS failed"
+                                            }
+                                            if (interactionState == InteractionState.WAITING_REPLY ||
+                                                interactionState == InteractionState.PLAYING
+                                            ) {
+                                                delay(VadConfig.POST_PLAYBACK_MUTE_GUARD_MS)
+                                                if (!streamingPlayer.isPlaying() && !exoPlayer.isPlaying && exoPlayer.mediaItemCount == 0) {
+                                                    interactionState = InteractionState.LISTENING
+                                                    statusText = "Listening (Ready)..."
+                                                }
                                             }
                                         }
                                     }
@@ -576,6 +743,7 @@ fun KittScreen(
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                         webSocket.close(1000, null)
+                        activeWebSocketRef.compareAndSet(webSocket, null)
                         isWsConnected.set(false)
                         scope.launch(Dispatchers.Main) { wsConnectedState = false }
                         disconnectSignal.complete(Unit)
@@ -583,6 +751,7 @@ fun KittScreen(
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         Log.i("KittTalker", "WS: Closed ($code: $reason)")
+                        activeWebSocketRef.compareAndSet(webSocket, null)
                         isWsConnected.set(false)
                         scope.launch(Dispatchers.Main) { wsConnectedState = false }
                         disconnectSignal.complete(Unit)
@@ -590,6 +759,7 @@ fun KittScreen(
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: okhttp3.Response?) {
                         Log.w("KittTalker", "WS: Failure (${t.message})")
+                        activeWebSocketRef.compareAndSet(webSocket, null)
                         isWsConnected.set(false)
                         scope.launch(Dispatchers.Main) { wsConnectedState = false }
                         disconnectSignal.complete(Unit)
@@ -597,6 +767,7 @@ fun KittScreen(
                 })
                 disconnectSignal.await()
             } finally {
+                activeWebSocketRef.set(null)
                 isWsConnected.set(false)
                 wsConnectedState = false
                 try {
@@ -607,19 +778,19 @@ fun KittScreen(
         }
     }
 
-    // Fallback Polling effect: WS未接続時のみ、返答待ち時は 500ms、通常時は 2000ms でポーリング
+    // Fallback Polling effect: WS未接続時のみポーリング稼働
     LaunchedEffect(baseUrl, kittId) {
         while (true) {
             val pollDelay = if (interactionState == InteractionState.WAITING_REPLY) 500L else 2000L
             delay(pollDelay)
 
-            // WS接続中、またはユーザー発話中(HEARING)・送信中(SENDING)・再生中(PLAYING)および前回ポーリング未完了時はスキップ
             if (!isWsConnected.get() &&
                 interactionState != InteractionState.HEARING &&
                 interactionState != InteractionState.SENDING &&
                 interactionState != InteractionState.PLAYING &&
-                !isSendingAudio.get() &&
+                !isSendingHttpAudio.get() &&
                 !isAudioPlaying.get() &&
+                !streamingPlayer.isPlaying() &&
                 !exoPlayer.isPlaying &&
                 exoPlayer.mediaItemCount == 0 &&
                 apiService != null &&
@@ -683,7 +854,7 @@ fun KittScreen(
             isError = apiService == null
         )
 
-        // Kitt Selector (enabled = false + Box.clickable により指の微細なブレでタップがキャンセルされるのを防止)
+        // Kitt Selector
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -743,7 +914,7 @@ fun KittScreen(
             }
         }
 
-        // Mood / Interaction Indicator (タップで強制リフレッシュ/再リッスン可能なトリガー付き)
+        // Mood / Interaction Indicator
         Box(
             modifier = Modifier
                 .size(130.dp)
@@ -752,15 +923,14 @@ fun KittScreen(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) {
-                    if (!exoPlayer.isPlaying && apiService != null) {
-                        isSendingAudio.set(false)
+                    if (!streamingPlayer.isPlaying() && !exoPlayer.isPlaying && apiService != null) {
+                        isSendingHttpAudio.set(false)
                         interactionState = InteractionState.LISTENING
                         statusText = "Listening (Ready)..."
                     }
                 },
             contentAlignment = Alignment.Center
         ) {
-            // Outer glow circle (animated pulse during listening)
             Surface(
                 modifier = Modifier
                     .fillMaxSize()
@@ -768,7 +938,6 @@ fun KittScreen(
                 shape = androidx.compose.foundation.shape.CircleShape,
                 color = coreColor.copy(alpha = 0.25f)
             ) {}
-            // Core
             Surface(
                 modifier = Modifier.size(80.dp),
                 shape = androidx.compose.foundation.shape.CircleShape,
@@ -784,7 +953,7 @@ fun KittScreen(
         Spacer(modifier = Modifier.height(12.dp))
 
         Text(
-            text = "Status: $statusText" + if (wsConnectedState) " [WS]" else "",
+            text = "Status: $statusText" + if (wsConnectedState) " [WS v2]" else "",
             style = MaterialTheme.typography.bodyLarge
         )
         Spacer(modifier = Modifier.height(8.dp))
@@ -931,12 +1100,10 @@ fun pollForContent(apiService: KittApiService, id: String, onContentReceived: (K
 fun getMoodColor(mood: String?): Color {
     val m = (mood ?: "neutral").lowercase()
     return when {
-        // Kitt's Top 3
         m.contains("assisting") -> Color(0xFF00BCD4) // Cyan (Default)
         m.contains("smug")      -> Color(0xFF9C27B0) // Purple
         m.contains("kindly")    -> Color(0xFFFF80AB) // Pink
 
-        // Universal Emotions
         m.contains("happy") || m.contains("joy") -> Color(0xFFFFC107) // Amber
         m.contains("sad") || m.contains("cry")   -> Color(0xFF2196F3) // Blue
         m.contains("angr") || m.contains("mad")  -> Color(0xFFF44336) // Red
@@ -944,33 +1111,23 @@ fun getMoodColor(mood: String?): Color {
         m.contains("surpris") || m.contains("shock") -> Color(0xFF4CAF50) // Green
         m.contains("love") || m.contains("sedu") -> Color(0xFFE91E63) // Deep Pink
 
-        // Others
         m.contains("serious") || m.contains("cold") -> Color(0xFF607D8B) // Blue Grey
 
-        // Default (Original Cyan)
         else -> Color(0xFF00BCD4)
     }
 }
 
 fun enqueueOrPlayAudio(exoPlayer: ExoPlayer, baseUrl: String, audioPath: String) {
-    Log.d("KittTalker", "DEBUG: Raw audioPath from server: $audioPath")
-
     var cleanedPath = audioPath
-
-    // 1. Remove "/app" if it's there (case for internal container paths)
     if (cleanedPath.startsWith("/app/")) {
         cleanedPath = cleanedPath.removePrefix("/app")
     }
-
-    // 2. Ensure it starts with "/" for consistent concatenation
     if (!cleanedPath.startsWith("/")) {
         cleanedPath = "/$cleanedPath"
     }
 
     val finalBaseUrl = if (baseUrl.endsWith("/")) baseUrl.substring(0, baseUrl.length - 1) else baseUrl
     val fullUrl = "$finalBaseUrl$cleanedPath"
-
-    Log.d("KittTalker", "DEBUG: Final Playback URL: $fullUrl")
 
     val mediaItem = MediaItem.fromUri(fullUrl)
     if (exoPlayer.playbackState == Player.STATE_IDLE ||
