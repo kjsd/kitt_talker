@@ -39,6 +39,9 @@ android {
     buildFeatures {
         compose = true
     }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -53,7 +56,12 @@ dependencies {
     implementation(libs.retrofit)
     implementation(libs.retrofit.gson)
     implementation(libs.androidx.media3.exoplayer)
+
+    // Silero VAD v5 ONNX Runtime (Android AAR + JVM unit-test runtime)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+
     testImplementation(libs.junit)
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.20.0")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
