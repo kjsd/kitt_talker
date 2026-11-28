@@ -198,6 +198,7 @@ fun KittScreen(
     val isSendingHttpAudio = remember { AtomicBoolean(false) }
     val isPolling = remember { AtomicBoolean(false) }
     val isWsConnected = remember { AtomicBoolean(false) }
+    val isServerProtocolV2 = remember { AtomicBoolean(false) }
     val isStreamComplete = remember { AtomicBoolean(true) }
     val beepMuteUntilMs = remember { AtomicLong(0L) }
 
@@ -207,6 +208,7 @@ fun KittScreen(
     val currentUtteranceStreamedWs = remember { AtomicBoolean(false) }
 
     var wsConnectedState by remember { mutableStateOf(false) }
+    var wsProtocolVersionState by remember { mutableStateOf(1) }
     var isForeground by remember { mutableStateOf(true) }
 
     val wsClient = remember {
@@ -266,7 +268,7 @@ fun KittScreen(
             context = context.applicationContext,
             onSpeechStarted = {
                 val ws = activeWebSocketRef.get()
-                if (isWsConnected.get() && ws != null) {
+                if (isWsConnected.get() && isServerProtocolV2.get() && ws != null) {
                     val seq = utteranceSeqGen.incrementAndGet()
                     activeStreamSeq.set(seq)
                     val startJson = JSONObject()
@@ -652,6 +654,12 @@ fun KittScreen(
                             val type = obj.optString("type", "")
                             scope.launch(Dispatchers.Main) {
                                 when (type) {
+                                    "connected" -> {
+                                        val ver = obj.optInt("protocol_version", 1)
+                                        isServerProtocolV2.set(ver >= 2)
+                                        wsProtocolVersionState = ver
+                                        Log.i("KittTalker", "WS Handshake complete (server protocol_version=$ver)")
+                                    }
                                     "stt" -> {
                                         val userText = obj.optString("text", "")
                                         if (userText.isNotBlank()) {
@@ -745,7 +753,11 @@ fun KittScreen(
                         webSocket.close(1000, null)
                         activeWebSocketRef.compareAndSet(webSocket, null)
                         isWsConnected.set(false)
-                        scope.launch(Dispatchers.Main) { wsConnectedState = false }
+                        isServerProtocolV2.set(false)
+                        scope.launch(Dispatchers.Main) {
+                            wsConnectedState = false
+                            wsProtocolVersionState = 1
+                        }
                         disconnectSignal.complete(Unit)
                     }
 
@@ -753,7 +765,11 @@ fun KittScreen(
                         Log.i("KittTalker", "WS: Closed ($code: $reason)")
                         activeWebSocketRef.compareAndSet(webSocket, null)
                         isWsConnected.set(false)
-                        scope.launch(Dispatchers.Main) { wsConnectedState = false }
+                        isServerProtocolV2.set(false)
+                        scope.launch(Dispatchers.Main) {
+                            wsConnectedState = false
+                            wsProtocolVersionState = 1
+                        }
                         disconnectSignal.complete(Unit)
                     }
 
@@ -761,7 +777,11 @@ fun KittScreen(
                         Log.w("KittTalker", "WS: Failure (${t.message})")
                         activeWebSocketRef.compareAndSet(webSocket, null)
                         isWsConnected.set(false)
-                        scope.launch(Dispatchers.Main) { wsConnectedState = false }
+                        isServerProtocolV2.set(false)
+                        scope.launch(Dispatchers.Main) {
+                            wsConnectedState = false
+                            wsProtocolVersionState = 1
+                        }
                         disconnectSignal.complete(Unit)
                     }
                 })
@@ -769,7 +789,9 @@ fun KittScreen(
             } finally {
                 activeWebSocketRef.set(null)
                 isWsConnected.set(false)
+                isServerProtocolV2.set(false)
                 wsConnectedState = false
+                wsProtocolVersionState = 1
                 try {
                     currentSocket?.close(1000, "Disconnecting")
                 } catch (_: Exception) {}
@@ -953,7 +975,7 @@ fun KittScreen(
         Spacer(modifier = Modifier.height(12.dp))
 
         Text(
-            text = "Status: $statusText" + if (wsConnectedState) " [WS v2]" else "",
+            text = "Status: $statusText" + if (wsConnectedState) " [WS v$wsProtocolVersionState]" else "",
             style = MaterialTheme.typography.bodyLarge
         )
         Spacer(modifier = Modifier.height(8.dp))
