@@ -148,4 +148,62 @@ class RealtimeVoiceUnitTest {
         // Invalid tag must return null
         assertNull(StreamingAudioPlayer.parseDownstreamPcmFrame(upFrame))
     }
+
+    @Test
+    fun dtxAudioFrameStreamerEncodes0x03FramesWithPreRollSpeakerAndBeepFlags() {
+        val model = FakeProbabilityModel(prob = 0.05f)
+        val emittedFrames = mutableListOf<ByteArray>()
+        var dtxIdleCount = 0
+
+        val streamer = DtxAudioFrameStreamer(
+            model = model,
+            onAudioFrame = { emittedFrames.add(it) },
+            onDtxIdle = { dtxIdleCount++ },
+            preRollFrames = 3,
+            idleHangoverFrames = 2
+        )
+
+        val silence = ShortArray(VadConfig.WINDOW_SAMPLES)
+        val voice = sineWindow(amplitude = 1_500)
+
+        // 1. Dead silence stays asleep (0 frames emitted)
+        repeat(6) { streamer.feedWindow512(silence) }
+        assertEquals(0, emittedFrames.size)
+        assertFalse(streamer.isStreaming)
+
+        // 2. Wake with speakerPlaying=true and beepPlaying=true -> flushes pre-roll with dtx_reset on first frame!
+        model.prob = 0.85f
+        repeat(3) {
+            streamer.feedWindow512(voice, speakerPlaying = true, beepPlaying = true)
+        }
+        assertTrue(streamer.isStreaming)
+        assertEquals(3, emittedFrames.size)
+
+        val first = emittedFrames[0]
+        assertEquals(DtxAudioFrameStreamer.FRAME_TAG, first[0])
+        assertTrue((first[1].toInt() and DtxAudioFrameStreamer.FLAG_DTX_RESET) != 0)
+
+        val last = emittedFrames.last()
+        assertEquals(DtxAudioFrameStreamer.FRAME_TAG, last[0])
+        assertEquals(0, last[1].toInt() and DtxAudioFrameStreamer.FLAG_DTX_RESET)
+        assertTrue((last[1].toInt() and DtxAudioFrameStreamer.FLAG_SPEAKER_PLAYING) != 0)
+        assertTrue((last[1].toInt() and DtxAudioFrameStreamer.FLAG_BEEP_PLAYING) != 0)
+        assertTrue((last[2].toInt() and 0xFF) > 200)
+
+        // 3. Return to silence for idleHangoverFrames -> emits audio_dtx_idle!
+        model.prob = 0.02f
+        repeat(6) { streamer.feedWindow512(silence) }
+        assertFalse(streamer.isStreaming)
+        assertEquals(1, dtxIdleCount)
+    }
+
+    @Test
+    fun externalMicDeviceClassifierDistinguishesExternalMicsFromBuiltinMic() {
+        assertTrue(VoiceActivityDetector.isExternalMicType(android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET))
+        assertTrue(VoiceActivityDetector.isExternalMicType(android.media.AudioDeviceInfo.TYPE_USB_HEADSET))
+        assertTrue(VoiceActivityDetector.isExternalMicType(android.media.AudioDeviceInfo.TYPE_USB_DEVICE))
+        assertTrue(VoiceActivityDetector.isExternalMicType(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertFalse(VoiceActivityDetector.isExternalMicType(android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC))
+        assertFalse(VoiceActivityDetector.isExternalMicType(android.media.AudioDeviceInfo.TYPE_TELEPHONY))
+    }
 }

@@ -2,9 +2,16 @@ package org.kandj.kitt_talker
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,7 +21,206 @@ import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+/**
+ * Protocol v3 Thin Continuous DTX Audio Frame Streamer (`0x03` binary frames).
+ *
+ * Keeps the microphone live 24/7 (even while Kitt is talking!) and streams 96ms
+ * (3 * 512-sample @ 16kHz = 3,072 PCM bytes) frames with a 5-byte header to
+ * `KittAgent.Voice.StreamSegmenter` on the server:
+ *
+ *     <<0x03, flags::unsigned-8, max_prob_u8::unsigned-8, max_rms_u16::unsigned-big-16, pcm::binary>>
+ *
+ * Flags:
+ * - `0x01`: `dtx_reset` (first frame after waking from DTX silence)
+ * - `0x02`: `speaker_playing` (Kitt's TTS waveform is actively playing on device)
+ * - `0x04`: `beep_playing` (ACK/NACK beep tone is playing; server suppresses false onset)
+ */
+class DtxAudioFrameStreamer(
+    private val model: SpeechProbabilityModel,
+    private val onAudioFrame: (ByteArray) -> Unit,
+    private val onDtxIdle: () -> Unit = {},
+    private val wakeProbThreshold: Float = 0.16f,
+    private val wakeRmsThreshold: Double = 150.0,
+    private val sleepProbThreshold: Float = 0.12f,
+    private val sleepRmsThreshold: Double = 120.0,
+    private val preRollFrames: Int = 10,          // 10 * 96ms = 960ms rolling pre-roll
+    private val idleHangoverFrames: Int = 18,     // 18 * 96ms = 1,728ms quiet tail before DTX sleep
+    private val windowsPerFrame: Int = VadConfig.WINDOWS_PER_STREAM_CHUNK
+) {
+    companion object {
+        const val FRAME_TAG: Byte = 0x03
+        const val FLAG_DTX_RESET: Int = 0x01
+        const val FLAG_SPEAKER_PLAYING: Int = 0x02
+        const val FLAG_BEEP_PLAYING: Int = 0x04
+
+        fun encodeProtocolV3Frame(
+            pcmBytes: ByteArray,
+            maxProb: Float,
+            maxRms: Double,
+            dtxReset: Boolean,
+            speakerPlaying: Boolean,
+            beepPlaying: Boolean = false
+        ): ByteArray {
+            val flags =
+                (if (dtxReset) FLAG_DTX_RESET else 0) or
+                    (if (speakerPlaying) FLAG_SPEAKER_PLAYING else 0) or
+                    (if (beepPlaying) FLAG_BEEP_PLAYING else 0)
+            val probByte = (maxProb.coerceIn(0.0f, 1.0f) * 255.0f).roundToInt().coerceIn(0, 255)
+            val rmsShort = maxRms.roundToInt().coerceIn(0, 32767)
+
+            val out = ByteArray(5 + pcmBytes.size)
+            out[0] = FRAME_TAG
+            out[1] = flags.toByte()
+            out[2] = probByte.toByte()
+            out[3] = ((rmsShort ushr 8) and 0xFF).toByte()
+            out[4] = (rmsShort and 0xFF).toByte()
+            System.arraycopy(pcmBytes, 0, out, 5, pcmBytes.size)
+            return out
+        }
+    }
+
+    private data class BufferedFrame(
+        val pcmBytes: ByteArray,
+        val maxProb: Float,
+        val maxRms: Double,
+        val speakerPlaying: Boolean,
+        val beepPlaying: Boolean
+    )
+
+    private val preRollQueue = ArrayDeque<BufferedFrame>(preRollFrames + 1)
+    private val framePcmBuffer = ByteArrayOutputStream(VadConfig.WINDOW_SAMPLES * 2 * windowsPerFrame)
+
+    private var accWindows = 0
+    private var accMaxProb = 0.0f
+    private var accMaxRms = 0.0
+    private var accSpeakerPlaying = false
+    private var accBeepPlaying = false
+
+    private var dtxStreaming = false
+    private var quietFrames = 0
+
+    val isStreaming: Boolean
+        get() = dtxStreaming
+
+    fun reset() {
+        preRollQueue.clear()
+        framePcmBuffer.reset()
+        accWindows = 0
+        accMaxProb = 0.0f
+        accMaxRms = 0.0
+        accSpeakerPlaying = false
+        accBeepPlaying = false
+        val wasStreaming = dtxStreaming
+        dtxStreaming = false
+        quietFrames = 0
+        model.resetState()
+        if (wasStreaming) {
+            onDtxIdle()
+        }
+    }
+
+    fun feedWindow512(
+        windowShorts: ShortArray,
+        offset: Int = 0,
+        speakerPlaying: Boolean = false,
+        beepPlaying: Boolean = false
+    ) {
+        val pcmBytes = VadStreamProcessor.shortsToLittleEndianBytes(
+            windowShorts,
+            offset,
+            VadConfig.WINDOW_SAMPLES
+        )
+        val rms = VadStreamProcessor.calculateDcFreeRms(
+            windowShorts,
+            offset,
+            VadConfig.WINDOW_SAMPLES
+        )
+        val prob = model.processWindow512(windowShorts, offset)
+
+        framePcmBuffer.write(pcmBytes)
+        accMaxProb = max(accMaxProb, prob)
+        accMaxRms = max(accMaxRms, rms)
+        accSpeakerPlaying = accSpeakerPlaying || speakerPlaying
+        accBeepPlaying = accBeepPlaying || beepPlaying
+        accWindows++
+
+        if (accWindows >= windowsPerFrame) {
+            val completed = BufferedFrame(
+                pcmBytes = framePcmBuffer.toByteArray(),
+                maxProb = accMaxProb,
+                maxRms = accMaxRms,
+                speakerPlaying = accSpeakerPlaying,
+                beepPlaying = accBeepPlaying
+            )
+            framePcmBuffer.reset()
+            accWindows = 0
+            accMaxProb = 0.0f
+            accMaxRms = 0.0
+            accSpeakerPlaying = false
+            accBeepPlaying = false
+
+            processCompletedFrame(completed)
+        }
+    }
+
+    private fun processCompletedFrame(frame: BufferedFrame) {
+        if (!dtxStreaming) {
+            if (preRollQueue.size >= preRollFrames) {
+                preRollQueue.removeFirst()
+            }
+            preRollQueue.addLast(frame)
+
+            val shouldWake = frame.maxProb >= wakeProbThreshold || frame.maxRms >= wakeRmsThreshold
+            if (shouldWake) {
+                dtxStreaming = true
+                quietFrames = 0
+                var isFirstAfterWake = true
+                while (preRollQueue.isNotEmpty()) {
+                    val f = preRollQueue.removeFirst()
+                    onAudioFrame(
+                        encodeProtocolV3Frame(
+                            pcmBytes = f.pcmBytes,
+                            maxProb = f.maxProb,
+                            maxRms = f.maxRms,
+                            dtxReset = isFirstAfterWake,
+                            speakerPlaying = f.speakerPlaying,
+                            beepPlaying = f.beepPlaying
+                        )
+                    )
+                    isFirstAfterWake = false
+                }
+            }
+        } else {
+            onAudioFrame(
+                encodeProtocolV3Frame(
+                    pcmBytes = frame.pcmBytes,
+                    maxProb = frame.maxProb,
+                    maxRms = frame.maxRms,
+                    dtxReset = false,
+                    speakerPlaying = frame.speakerPlaying,
+                    beepPlaying = frame.beepPlaying
+                )
+            )
+
+            val isQuiet = frame.maxProb < sleepProbThreshold && frame.maxRms < sleepRmsThreshold
+            if (isQuiet) {
+                quietFrames++
+                if (quietFrames >= idleHangoverFrames) {
+                    dtxStreaming = false
+                    quietFrames = 0
+                    preRollQueue.clear()
+                    onDtxIdle()
+                }
+            } else {
+                quietFrames = 0
+            }
+        }
+    }
+}
 
 /**
  * Deterministic 32ms-window streaming VAD processor combining Silero VAD v5 neural probabilities
@@ -257,24 +463,162 @@ class VoiceActivityDetector(
     private val onSpeechChunk: (ByteArray) -> Unit = {},
     private val onSpeechEnded: (ByteArray) -> Unit,
     private val onSpeechAborted: () -> Unit = {},
+    private val onAudioFrame: (ByteArray) -> Unit = {},
+    private val onDtxIdle: () -> Unit = {},
+    private val useServerStreamMode: () -> Boolean = { false },
+    private val checkSpeakerPlaying: () -> Boolean = { false },
+    private val checkBeepPlaying: () -> Boolean = { false },
     private val checkIsMuted: () -> Boolean = { false }
 ) {
+    companion object {
+        val EXTERNAL_MIC_DEVICE_TYPES = setOf(
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_USB_DEVICE,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_USB_ACCESSORY,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_LINE_ANALOG,
+            AudioDeviceInfo.TYPE_LINE_DIGITAL,
+            AudioDeviceInfo.TYPE_AUX_LINE
+        )
+
+        fun isExternalMicType(deviceType: Int): Boolean =
+            deviceType in EXTERNAL_MIC_DEVICE_TYPES
+    }
+
     private val sampleRate = VadConfig.SAMPLE_RATE
     private val channelConfig = AudioFormat.CHANNEL_IN_MONO
     private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
 
+    private val audioManager: AudioManager? =
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
     private var audioRecord: AudioRecord? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var deviceCallback: AudioDeviceCallback? = null
+
     @Volatile
     private var isRunning = false
+    @Volatile
+    private var usingExternalMic = false
+    @Volatile
+    private var reopenAudioRecordRequested = false
     private var vadJob: Job? = null
 
     private var sileroEngine: SpeechProbabilityModel? = null
+    private var dtxStreamer: DtxAudioFrameStreamer? = null
     private var processor: VadStreamProcessor? = null
     @Volatile
     private var lastMutedTime = 0L
 
     fun markPlaybackEndedNow() {
         lastMutedTime = System.currentTimeMillis()
+    }
+
+    private fun hasExternalMicConnected(): Boolean {
+        val inputs = audioManager?.getDevices(AudioManager.GET_DEVICES_INPUTS) ?: return false
+        return inputs.any { it.isSource && isExternalMicType(it.type) }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openConfiguredAudioRecord(recordBufBytes: Int, externalMic: Boolean): AudioRecord? {
+        releaseAudioRecordAndEffects()
+
+        val primarySource =
+            if (externalMic) {
+                MediaRecorder.AudioSource.MIC
+            } else {
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            }
+
+        var rec = AudioRecord(
+            primarySource,
+            sampleRate,
+            channelConfig,
+            audioFormat,
+            recordBufBytes
+        )
+
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            Log.w("VAD", "Primary AudioSource ($primarySource) init failed; falling back to MIC/DEFAULT...")
+            rec.release()
+            rec = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                channelConfig,
+                audioFormat,
+                recordBufBytes
+            )
+        }
+
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            rec = AudioRecord(
+                MediaRecorder.AudioSource.DEFAULT,
+                sampleRate,
+                channelConfig,
+                audioFormat,
+                recordBufBytes
+            )
+        }
+
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            return null
+        }
+
+        if (!externalMic) {
+            enableBuiltinAecAndNs(rec.audioSessionId)
+        }
+
+        usingExternalMic = externalMic
+        val modeLabel = if (externalMic) "EXTERNAL_MIC (raw MIC)" else "BUILTIN_MIC (VOICE_COMMUNICATION + HW AEC)"
+        Log.i("VAD", "🎙️ AudioRecord configured: $modeLabel")
+        return rec
+    }
+
+    private fun enableBuiltinAecAndNs(sessionId: Int) {
+        try {
+            if (AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply {
+                    enabled = true
+                    Log.i("VAD", "AcousticEchoCanceler enabled (session=$sessionId)")
+                }
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply {
+                    enabled = true
+                    Log.i("VAD", "NoiseSuppressor enabled (session=$sessionId)")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("VAD", "Failed to attach hardware AEC/NS", e)
+        }
+    }
+
+    private fun releaseAudioRecordAndEffects() {
+        try {
+            audioRecord?.let { rec ->
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    rec.stop()
+                }
+                rec.release()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            echoCanceler?.release()
+        } catch (_: Exception) {
+        }
+        try {
+            noiseSuppressor?.release()
+        } catch (_: Exception) {
+        }
+        audioRecord = null
+        echoCanceler = null
+        noiseSuppressor = null
     }
 
     @SuppressLint("MissingPermission")
@@ -284,6 +628,13 @@ class VoiceActivityDetector(
         val modelBytes = context.assets.open("silero_vad.onnx").use { it.readBytes() }
         val engine = SileroVadEngine(modelBytes)
         sileroEngine = engine
+
+        val thinStreamer = DtxAudioFrameStreamer(
+            model = engine,
+            onAudioFrame = onAudioFrame,
+            onDtxIdle = onDtxIdle
+        )
+        dtxStreamer = thinStreamer
 
         val streamProcessor = VadStreamProcessor(
             model = engine,
@@ -297,51 +648,69 @@ class VoiceActivityDetector(
         val minBufBytes = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
         val recordBufBytes = maxOf(
             if (minBufBytes > 0) minBufBytes * 2 else 4096,
-            VadConfig.WINDOW_SAMPLES * 2 * 4
+            VadConfig.WINDOW_SAMPLES * 2 * 8
         )
 
-        // 外部マイク接続を前提とするため、OSの内蔵処理に邪魔されない MIC を優先使用
-        audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            sampleRate,
-            channelConfig,
-            audioFormat,
-            recordBufBytes
-        )
-
-        if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
-            Log.w("VAD", "AudioRecord MIC init failed; falling back to DEFAULT...")
-            audioRecord?.release()
-            audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.DEFAULT,
-                sampleRate,
-                channelConfig,
-                audioFormat,
-                recordBufBytes
-            )
-        }
-
-        if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+        val initialExternal = hasExternalMicConnected()
+        val initialRec = openConfiguredAudioRecord(recordBufBytes, initialExternal)
+        if (initialRec == null) {
             Log.e("VAD", "AudioRecord initialization failed completely")
             engine.close()
             sileroEngine = null
+            dtxStreamer = null
             processor = null
-            audioRecord = null
             return
         }
+        audioRecord = initialRec
+        reopenAudioRecordRequested = false
+
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                val nowExternal = hasExternalMicConnected()
+                if (nowExternal != usingExternalMic) {
+                    Log.i("VAD", "🔌 Audio input device added -> scheduling dynamic switch (externalMic=$nowExternal)")
+                    reopenAudioRecordRequested = true
+                }
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                val nowExternal = hasExternalMicConnected()
+                if (nowExternal != usingExternalMic) {
+                    Log.i("VAD", "🔌 Audio input device removed -> scheduling dynamic switch (externalMic=$nowExternal)")
+                    reopenAudioRecordRequested = true
+                }
+            }
+        }
+        deviceCallback = callback
+        audioManager?.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
 
         isRunning = true
         audioRecord?.startRecording()
         Log.i(
             "VAD",
-            "🎙️ Silero VAD v5 started (16kHz PCM, gate=${VadConfig.START_RMS_FLOOR}/${VadConfig.CONTINUE_RMS_FLOOR}, tail=608ms/864ms)"
+            "🎙️ Silero VAD v5 started (Protocol v3 Full-Duplex DTX + Dynamic External/AEC Mic)"
         )
 
         vadJob = CoroutineScope(Dispatchers.IO).launch {
             val window = ShortArray(VadConfig.WINDOW_SAMPLES)
             var filled = 0
+            var wasServerMode = false
 
             while (isRunning) {
+                if (reopenAudioRecordRequested) {
+                    reopenAudioRecordRequested = false
+                    val wantExternal = hasExternalMicConnected()
+                    if (wantExternal != usingExternalMic) {
+                        val switched = openConfiguredAudioRecord(recordBufBytes, wantExternal)
+                        if (switched != null) {
+                            audioRecord = switched
+                            switched.startRecording()
+                            filled = 0
+                            Log.i("VAD", "✅ Dynamically switched mic mode (externalMic=$wantExternal)")
+                        }
+                    }
+                }
+
                 val read = audioRecord?.read(window, filled, VadConfig.WINDOW_SAMPLES - filled) ?: -1
                 if (read <= 0) {
                     delay(15)
@@ -352,23 +721,42 @@ class VoiceActivityDetector(
                 if (filled < VadConfig.WINDOW_SAMPLES) continue
                 filled = 0
 
-                val now = System.currentTimeMillis()
-                if (checkIsMuted()) {
-                    lastMutedTime = now
-                    streamProcessor.reset(abortActive = true)
-                    continue
+                val serverMode = useServerStreamMode()
+                if (serverMode != wasServerMode) {
+                    if (serverMode) {
+                        streamProcessor.reset(abortActive = true)
+                    } else {
+                        thinStreamer.reset()
+                    }
+                    wasServerMode = serverMode
                 }
 
-                // 再生終了直後の残響（エコー）を拾わないように 600ms 待機
-                if (now - lastMutedTime < VadConfig.POST_PLAYBACK_MUTE_GUARD_MS) {
-                    continue
-                }
+                if (serverMode) {
+                    // Protocol v3: Full-duplex always-on mic (never muted during Kitt's speech!)
+                    thinStreamer.feedWindow512(
+                        windowShorts = window,
+                        offset = 0,
+                        speakerPlaying = checkSpeakerPlaying(),
+                        beepPlaying = checkBeepPlaying()
+                    )
+                } else {
+                    val now = System.currentTimeMillis()
+                    if (checkIsMuted()) {
+                        lastMutedTime = now
+                        streamProcessor.reset(abortActive = true)
+                        continue
+                    }
 
-                val hitMaxCut = streamProcessor.feedWindow512(window, 0)
-                if (hitMaxCut) {
-                    // 会場ノイズ等で 20s 上限に達した場合、直後のチャンクで即座に再トリガーしないようクールダウン
-                    lastMutedTime = System.currentTimeMillis()
-                    Log.w("VAD", "Max speech duration (20s) reached; forced commit & cooldown.")
+                    // 再生終了直後の残響（エコー）を拾わないように 600ms 待機 (v2 fallback only)
+                    if (now - lastMutedTime < VadConfig.POST_PLAYBACK_MUTE_GUARD_MS) {
+                        continue
+                    }
+
+                    val hitMaxCut = streamProcessor.feedWindow512(window, 0)
+                    if (hitMaxCut) {
+                        lastMutedTime = System.currentTimeMillis()
+                        Log.w("VAD", "Max speech duration (20s) reached; forced commit & cooldown.")
+                    }
                 }
             }
         }
@@ -376,19 +764,28 @@ class VoiceActivityDetector(
 
     fun stop() {
         isRunning = false
+        reopenAudioRecordRequested = false
+        deviceCallback?.let { cb ->
+            try {
+                audioManager?.unregisterAudioDeviceCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        deviceCallback = null
+
         vadJob?.cancel()
         vadJob = null
+        dtxStreamer?.reset()
+        dtxStreamer = null
         processor?.reset(abortActive = true)
         processor = null
 
+        releaseAudioRecordAndEffects()
         try {
-            audioRecord?.stop()
-            audioRecord?.release()
             sileroEngine?.close()
         } catch (e: Exception) {
-            Log.e("VAD", "Error stopping AudioRecord / SileroVAD", e)
+            Log.e("VAD", "Error closing SileroVAD", e)
         }
-        audioRecord = null
         sileroEngine = null
         Log.i("VAD", "Recording stopped")
     }

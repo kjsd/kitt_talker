@@ -199,6 +199,7 @@ fun KittScreen(
     val isPolling = remember { AtomicBoolean(false) }
     val isWsConnected = remember { AtomicBoolean(false) }
     val isServerProtocolV2 = remember { AtomicBoolean(false) }
+    val isServerProtocolV3 = remember { AtomicBoolean(false) }
     val isStreamComplete = remember { AtomicBoolean(true) }
     val beepMuteUntilMs = remember { AtomicLong(0L) }
 
@@ -225,11 +226,24 @@ fun KittScreen(
 
     val vadHolder = remember { AtomicReference<VoiceActivityDetector?>(null) }
 
-    // v=2 超低遅延 AudioTrack (MODE_STREAM) プレイヤー
+    val notifyServerPlaybackState: (Boolean) -> Unit = { playing ->
+        val ws = activeWebSocketRef.get()
+        if (ws != null && isWsConnected.get() && isServerProtocolV3.get()) {
+            ws.send(
+                JSONObject()
+                    .put("type", "playback_state")
+                    .put("playing", playing)
+                    .toString()
+            )
+        }
+    }
+
+    // v=2/v=3 超低遅延 AudioTrack (MODE_STREAM) プレイヤー
     val streamingPlayer = remember {
         StreamingAudioPlayer(
             onPlaybackStarted = {
                 isAudioPlaying.set(true)
+                notifyServerPlaybackState(true)
                 scope.launch(Dispatchers.Main) {
                     interactionState = InteractionState.PLAYING
                     statusText = "Kitt is talking..."
@@ -237,18 +251,26 @@ fun KittScreen(
             },
             onPlaybackCompleted = {
                 isAudioPlaying.set(false)
+                notifyServerPlaybackState(false)
                 vadHolder.get()?.markPlaybackEndedNow()
                 scope.launch(Dispatchers.Main) {
                     if (!isStreamComplete.get()) {
                         interactionState = InteractionState.WAITING_REPLY
                         statusText = "Kitt is thinking..."
                     } else {
-                        interactionState = InteractionState.IDLE
-                        statusText = "Finished speaking."
-                        delay(VadConfig.POST_PLAYBACK_MUTE_GUARD_MS)
-                        if (!isAudioPlaying.get() && !exoPlayer.isPlaying && exoPlayer.mediaItemCount == 0) {
-                            interactionState = InteractionState.LISTENING
-                            statusText = "Listening (Ready)..."
+                        if (isServerProtocolV3.get()) {
+                            if (!isAudioPlaying.get() && !exoPlayer.isPlaying && exoPlayer.mediaItemCount == 0) {
+                                interactionState = InteractionState.LISTENING
+                                statusText = "Listening (Ready)..."
+                            }
+                        } else {
+                            interactionState = InteractionState.IDLE
+                            statusText = "Finished speaking."
+                            delay(VadConfig.POST_PLAYBACK_MUTE_GUARD_MS)
+                            if (!isAudioPlaying.get() && !exoPlayer.isPlaying && exoPlayer.mediaItemCount == 0) {
+                                interactionState = InteractionState.LISTENING
+                                statusText = "Listening (Ready)..."
+                            }
                         }
                     }
                 }
@@ -421,6 +443,27 @@ fun KittScreen(
                     }
                 }
             },
+            onAudioFrame = { frameBytes ->
+                val ws = activeWebSocketRef.get()
+                if (ws != null && isWsConnected.get()) {
+                    ws.send(ByteString.of(frameBytes, 0, frameBytes.size))
+                }
+            },
+            onDtxIdle = {
+                val ws = activeWebSocketRef.get()
+                if (ws != null && isWsConnected.get()) {
+                    ws.send(JSONObject().put("type", "audio_dtx_idle").toString())
+                }
+            },
+            useServerStreamMode = {
+                isWsConnected.get() && isServerProtocolV3.get()
+            },
+            checkSpeakerPlaying = {
+                isAudioPlaying.get() || streamingPlayer.isWritingOrDrainingPcm()
+            },
+            checkBeepPlaying = {
+                System.currentTimeMillis() < beepMuteUntilMs.get()
+            },
             checkIsMuted = {
                 isAudioPlaying.get() ||
                     streamingPlayer.isPlaying() ||
@@ -490,8 +533,10 @@ fun KittScreen(
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
                     isAudioPlaying.set(true)
+                    notifyServerPlaybackState(true)
                 } else if (!streamingPlayer.isPlaying()) {
                     isAudioPlaying.set(false)
+                    notifyServerPlaybackState(false)
                 }
             }
 
@@ -622,13 +667,13 @@ fun KittScreen(
             cleanBase.startsWith("http://") -> "ws://" + cleanBase.removePrefix("http://")
             else -> return@LaunchedEffect
         }
-        val wsUrl = "$wsBase/kitts/$kittId/ws?v=2"
+        val wsUrl = "$wsBase/kitts/$kittId/ws?v=3"
 
         while (true) {
             val disconnectSignal = CompletableDeferred<Unit>()
             var currentSocket: WebSocket? = null
             try {
-                Log.i("KittTalker", "WS v2: Connecting to $wsUrl")
+                Log.i("KittTalker", "WS v3: Connecting to $wsUrl")
                 val request = Request.Builder().url(wsUrl).build()
                 currentSocket = wsClient.newWebSocket(request, object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
@@ -657,8 +702,36 @@ fun KittScreen(
                                     "connected" -> {
                                         val ver = obj.optInt("protocol_version", 1)
                                         isServerProtocolV2.set(ver >= 2)
+                                        isServerProtocolV3.set(ver >= 3)
                                         wsProtocolVersionState = ver
+                                        if (ver >= 3 && (isAudioPlaying.get() || streamingPlayer.isPlaying())) {
+                                            notifyServerPlaybackState(true)
+                                        }
                                         Log.i("KittTalker", "WS Handshake complete (server protocol_version=$ver)")
+                                    }
+                                    "vad_state" -> {
+                                        val listening = obj.optBoolean("listening", false)
+                                        if (listening) {
+                                            if (interactionState != InteractionState.PLAYING) {
+                                                interactionState = InteractionState.HEARING
+                                                statusText = "Hearing voice..."
+                                            }
+                                        } else if (interactionState == InteractionState.HEARING) {
+                                            interactionState = InteractionState.LISTENING
+                                            statusText = "Listening (Ready)..."
+                                        }
+                                    }
+                                    "turn_committed" -> {
+                                        val committedText = obj.optString("text", "")
+                                        if (committedText.isNotBlank()) {
+                                            recognizedText = committedText
+                                        }
+                                        beepMuteUntilMs.set(System.currentTimeMillis() + VadConfig.SEND_BEEP_MUTE_GUARD_MS)
+                                        playSendBeep()
+                                        if (!isAudioPlaying.get() && interactionState != InteractionState.PLAYING) {
+                                            interactionState = InteractionState.WAITING_REPLY
+                                            statusText = "Kitt is thinking..."
+                                        }
                                     }
                                     "stt" -> {
                                         val userText = obj.optString("text", "")
@@ -690,6 +763,7 @@ fun KittScreen(
                                         isStreamComplete.set(true)
                                         streamingPlayer.interrupt()
                                         isAudioPlaying.set(false)
+                                        notifyServerPlaybackState(false)
                                         interactionState = InteractionState.LISTENING
                                         statusText = "Listening (Ready)..."
                                     }
@@ -754,6 +828,7 @@ fun KittScreen(
                         activeWebSocketRef.compareAndSet(webSocket, null)
                         isWsConnected.set(false)
                         isServerProtocolV2.set(false)
+                        isServerProtocolV3.set(false)
                         scope.launch(Dispatchers.Main) {
                             wsConnectedState = false
                             wsProtocolVersionState = 1
@@ -766,6 +841,7 @@ fun KittScreen(
                         activeWebSocketRef.compareAndSet(webSocket, null)
                         isWsConnected.set(false)
                         isServerProtocolV2.set(false)
+                        isServerProtocolV3.set(false)
                         scope.launch(Dispatchers.Main) {
                             wsConnectedState = false
                             wsProtocolVersionState = 1
@@ -778,6 +854,7 @@ fun KittScreen(
                         activeWebSocketRef.compareAndSet(webSocket, null)
                         isWsConnected.set(false)
                         isServerProtocolV2.set(false)
+                        isServerProtocolV3.set(false)
                         scope.launch(Dispatchers.Main) {
                             wsConnectedState = false
                             wsProtocolVersionState = 1
@@ -790,6 +867,7 @@ fun KittScreen(
                 activeWebSocketRef.set(null)
                 isWsConnected.set(false)
                 isServerProtocolV2.set(false)
+                isServerProtocolV3.set(false)
                 wsConnectedState = false
                 wsProtocolVersionState = 1
                 try {

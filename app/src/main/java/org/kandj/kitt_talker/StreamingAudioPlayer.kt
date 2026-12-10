@@ -38,6 +38,7 @@ class StreamingAudioPlayer(
     companion object {
         const val UPSTREAM_TAG_PCM: Byte = 0x01
         const val DOWNSTREAM_TAG_PCM: Byte = 0x02
+        const val UPSTREAM_TAG_DTX_FRAME: Byte = 0x03
         const val DEFAULT_SAMPLE_RATE = 44100
         private const val WRITE_SLICE_BYTES = 4096
 
@@ -90,8 +91,17 @@ class StreamingAudioPlayer(
     private var playJob: Job? = null
     @Volatile
     private var playing = false
+    @Volatile
+    private var writingOrDraining = false
+    @Volatile
+    private var lastOutputEndedAtMs = 0L
 
     fun isPlaying(): Boolean = playing
+
+    fun isWritingOrDrainingPcm(): Boolean =
+        writingOrDraining ||
+            (playing && audioQueue.isNotEmpty()) ||
+            (System.currentTimeMillis() - lastOutputEndedAtMs) < 300L
 
     fun isActiveOrQueued(): Boolean = playing || audioQueue.isNotEmpty()
 
@@ -119,6 +129,7 @@ class StreamingAudioPlayer(
         playJob?.cancel()
         playJob = null
         playing = false
+        writingOrDraining = false
         framesWrittenSinceStart = 0L
         try {
             audioTrack?.pause()
@@ -194,9 +205,16 @@ class StreamingAudioPlayer(
                     if (chunk == null) {
                         if (streamComplete.get() && audioQueue.isEmpty()) {
                             // Drain remaining hardware buffer (~50-200ms) so the final syllable isn't clipped
+                            writingOrDraining = true
                             drainHardwareBuffer(activeTrack)
+                            writingOrDraining = false
+                            lastOutputEndedAtMs = System.currentTimeMillis()
                             break
                         }
+                        if (writingOrDraining) {
+                            lastOutputEndedAtMs = System.currentTimeMillis()
+                        }
+                        writingOrDraining = false
                         idleWaitMs += 60L
                         if (idleWaitMs >= 15_000L) {
                             Log.w("StreamingAudio", "Timed out waiting for remaining PCM chunks (15s)")
@@ -217,6 +235,7 @@ class StreamingAudioPlayer(
 
                     var cursor = chunk.pcmOffset
                     val end = chunk.pcmOffset + chunk.pcmLength
+                    writingOrDraining = true
                     while (cursor < end && isActive && playing) {
                         val slice = minOf(WRITE_SLICE_BYTES, end - cursor)
                         val written = track.write(chunk.pcmData, cursor, slice)
@@ -228,7 +247,11 @@ class StreamingAudioPlayer(
             } catch (e: Exception) {
                 Log.e("StreamingAudio", "Error in PCM playback loop", e)
             } finally {
+                if (writingOrDraining) {
+                    lastOutputEndedAtMs = System.currentTimeMillis()
+                }
                 playing = false
+                writingOrDraining = false
                 framesWrittenSinceStart = 0L
                 try {
                     activeTrack?.pause()
